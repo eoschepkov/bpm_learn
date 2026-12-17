@@ -1,0 +1,111 @@
+# Инфраструктура проекта bpm_learn.
+# Запуск:  docker compose up -d
+# Статус:  docker compose ps
+# Логи:    docker compose logs -f postgres
+# Остановка без потери данных: docker compose down
+# Остановка с удалением данных: docker compose down -v   (осторожно!)
+
+name: bpm_learn
+
+services:
+  # ---------------------------------------------------------------------------
+  # Postgres — «память конвейера»: состояние заявок и журнал событий.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: bpm-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-bpm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bpm}
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      # Скрипты ниже выполняются ТОЛЬКО при первом старте на пустом томе.
+      - ./infra/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bpm} -d ${POSTGRES_DB:-postgres}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - bpm
+
+  # ---------------------------------------------------------------------------
+  # RabbitMQ — «транспорт»: очередь заданий и доменные события.
+  # Веб-панель: http://localhost:15672
+  # ---------------------------------------------------------------------------
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: bpm-rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-bpm}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-bpm}
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_UI_PORT:-15672}:15672"
+    volumes:
+      - rabbit_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - bpm
+
+  # ---------------------------------------------------------------------------
+  # MinIO — «склад»: файлы заявок (S3-совместимое объектное хранилище).
+  # API:      http://localhost:9000
+  # Консоль:  http://localhost:9001
+  # ---------------------------------------------------------------------------
+  minio:
+    image: pgsty/minio:latest
+    container_name: bpm-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "${MINIO_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - bpm
+
+  # ---------------------------------------------------------------------------
+  # minio-init — одноразовая задача: создать бакет, если его нет.
+  # Это НЕ сервис: после успешной работы контейнер завершается (exited 0).
+  # restart: on-failure заставляет его повторять попытки, пока MinIO стартует.
+  # ---------------------------------------------------------------------------
+  minio-init:
+    image: pgsty/mc:latest
+    container_name: bpm-minio-init
+    depends_on:
+      minio:
+        condition: service_started
+    environment:
+      # mc умеет брать настройки подключения из MC_HOST_<alias>.
+      # Пароль подставляется в URL, поэтому избегай символов @ : / ? # в нём.
+      MC_HOST_local: http://${MINIO_ROOT_USER:-minioadmin}:${MINIO_ROOT_PASSWORD:-minioadmin}@minio:9000
+    entrypoint: ["/usr/bin/mc"]
+    command: ["mb", "--ignore-existing", "local/${MINIO_BUCKET:-applications}"]
+    restart: on-failure
+    networks:
+      - bpm
+
+volumes:
+  pg_data:
+  rabbit_data:
+  minio_data:
+
+networks:
+  bpm:
+    driver: bridge
